@@ -194,6 +194,124 @@ index 81a2eb8..512d981 100644
  #[tokio::test]
  async fn failed_execution_turns_block_goal_unless_a_tool_succeeds() -> anyhow::Result<()> {
      for (recovery_turn, status_only_turn, blocking_turn) in
+diff --git a/codex-rs/tui/src/app/daybreak.rs b/codex-rs/tui/src/app/daybreak.rs
+index b013291..1671bad 100644
+--- a/codex-rs/tui/src/app/daybreak.rs
++++ b/codex-rs/tui/src/app/daybreak.rs
+@@ -10,19 +10,11 @@ impl App {
+         thread_id: ThreadId,
+         model: &str,
+     ) -> Result<Option<CyberAccessProgram>, String> {
+-        let side_chat = self.chat_widget.side_conversation_active()
+-            || self.threads.side_threads.contains_key(&thread_id);
+-        // Omission allows the server to pick Daybreak, even when the side chat shows Off.
+-        if side_chat && self.chat_widget.catalog_requires_daybreak(model) {
+-            return Err(format!(
+-                "{model} requires Daybreak. Side chats need a model with Standard access."
+-            ));
+-        }
+         crate::daybreak::program_for_turn(
+             self.chat_widget.model_catalog().models(),
+             model,
+             self.chat_widget.daybreak_account_eligible(),
+-            !side_chat && self.chat_widget.daybreak_enabled_for_model(model),
++            self.chat_widget.daybreak_enabled_for_model(model),
+         )
+     }
+ 
+diff --git a/codex-rs/tui/src/app/side.rs b/codex-rs/tui/src/app/side.rs
+index 0b29c07..6917200 100644
+--- a/codex-rs/tui/src/app/side.rs
++++ b/codex-rs/tui/src/app/side.rs
+@@ -815,7 +815,7 @@ impl App {
+         }
+         fork_config.model_reasoning_effort = self.chat_widget.current_reasoning_effort();
+         fork_config.service_tier = self.chat_widget.configured_service_tier();
+-        fork_config.daybreak_enabled = false;
++        fork_config.daybreak_enabled = self.chat_widget.daybreak_enabled;
+         fork_config
+     }
+ 
+diff --git a/codex-rs/tui/src/app/tests/side_chat_policy_tests.rs b/codex-rs/tui/src/app/tests/side_chat_policy_tests.rs
+index bed3d7e..a751ec9 100644
+--- a/codex-rs/tui/src/app/tests/side_chat_policy_tests.rs
++++ b/codex-rs/tui/src/app/tests/side_chat_policy_tests.rs
+@@ -16,6 +16,35 @@ use core_test_support::responses;
+ use pretty_assertions::assert_eq;
+ use serde_json::json;
+ 
++#[tokio::test]
++async fn side_chat_inherits_daybreak_and_sends_the_selected_program() {
++    use codex_protocol::turn_input::CyberAccessProgram;
++
++    let mut app = make_test_app().await;
++    app.chat_widget
++        .set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
++    set_chatgpt_auth(&mut app.chat_widget);
++    let model = app.chat_widget.current_model().to_string();
++    let mut preset = crate::test_support::TEST_MODEL_PRESETS[0].clone();
++    preset.model = model.clone();
++    preset.available_access_programs = Some(crate::test_support::DAYBREAK_PROGRAMS.clone());
++    crate::chatwidget::tests::helpers::set_test_model_catalog(&mut app.chat_widget, vec![preset]);
++
++    app.chat_widget.set_daybreak_enabled(true);
++    assert!(app.side_fork_config().daybreak_enabled);
++    app.chat_widget.set_side_conversation_active(true);
++    assert_eq!(
++        app.daybreak_program_for_turn(ThreadId::new(), &model),
++        Ok(Some(CyberAccessProgram::DaybreakBlue))
++    );
++
++    app.chat_widget.set_daybreak_enabled(false);
++    assert_eq!(
++        app.daybreak_program_for_turn(ThreadId::new(), &model),
++        Ok(Some(CyberAccessProgram::Standard))
++    );
++}
++
+ /// Captures one real model request and waits until its turn can be inherited by a fork.
+ pub(super) async fn ask(
+     server: &mut AppServerSession,
+@@ -108,6 +137,10 @@ async fn check_side_chat_first_request(storage: SideChatStorage) -> Result<()> {
+         parent_request.body_json()["reasoning"]["effort"],
+         "disabled"
+     );
++    server
++        .thread_metadata_update_daybreak(parent, /*enabled*/ true)
++        .await?;
++    app.chat_widget.daybreak_enabled = true;
+     let fork = server
+         .sidebar_fork(
+             app.local_settings.clone(),
+@@ -119,6 +152,7 @@ async fn check_side_chat_first_request(storage: SideChatStorage) -> Result<()> {
+         )
+         .await?;
+     assert_eq!(fork.storage, storage);
++    assert!(fork.thread.session.daybreak_enabled);
+     fork.boundary.expect("side-chat context injection");
+     assert_eq!(fork.thread.session.reasoning_effort, None);
+     let child = ask(
+diff --git a/codex-rs/tui/src/app_server_session.rs b/codex-rs/tui/src/app_server_session.rs
+index c6b28ea..535c3b5 100644
+--- a/codex-rs/tui/src/app_server_session.rs
++++ b/codex-rs/tui/src/app_server_session.rs
+@@ -2114,9 +2114,14 @@ impl AppServerSession {
+             );
+         }
+         let cwd = cwd?;
++        let fork_daybreak_enabled = response.thread.daybreak_enabled;
+         let mut started = started_thread_from_fork_response(response, local_settings, cwd).await?;
+-        if presentation != ForkPresentation::Regular {
+-            started.session.daybreak_enabled = false;
++        if matches!(presentation, ForkPresentation::SideConversation(_))
++            && fork_daybreak_enabled.is_none()
++        {
++            // Temporary side chats have no persisted thread metadata. Use the
++            // preference captured from the parent when the fork was requested.
++            started.session.daybreak_enabled = config.daybreak_enabled;
+         }
+         started.session.fork_parent_title = fork_parent.and_then(|thread| thread.name);
+         if self.task_tools_available(thread_id) {
 diff --git a/codex-rs/tui/src/chatwidget.rs b/codex-rs/tui/src/chatwidget.rs
 index d333995..1ea360c 100644
 --- a/codex-rs/tui/src/chatwidget.rs
@@ -279,10 +397,22 @@ index 1184227..faa1dfd 100644
          return false;
      };
 diff --git a/codex-rs/tui/src/chatwidget/session_flow.rs b/codex-rs/tui/src/chatwidget/session_flow.rs
-index 6692ecb..92acb9b 100644
+index 6692ecb..23a6fe5 100644
 --- a/codex-rs/tui/src/chatwidget/session_flow.rs
 +++ b/codex-rs/tui/src/chatwidget/session_flow.rs
-@@ -233,6 +233,7 @@ impl ChatWidget {
+@@ -177,9 +177,8 @@ impl ChatWidget {
+         self.thread_settings_confirmed = session.thread_settings_confirmed;
+         self.confirmed_permissions = session.confirmed_permissions.clone();
+         self.sync_context_window_visibility();
+-        self.daybreak_enabled = self.config.features.enabled(Feature::CliDaybreak)
+-            && session.daybreak_enabled
+-            && !matches!(display, SessionConfiguredDisplay::SideConversation);
++        self.daybreak_enabled =
++            self.config.features.enabled(Feature::CliDaybreak) && session.daybreak_enabled;
+         #[cfg(target_os = "windows")]
+         if self.windows_sandbox_local_server
+             && matches!(self.codex_op_target, CodexOpTarget::AppEvent)
+@@ -233,6 +232,7 @@ impl ChatWidget {
          self.thread_name = session.thread_name.clone();
          self.current_goal_status_indicator = None;
          self.current_goal_status = None;
@@ -290,11 +420,29 @@ index 6692ecb..92acb9b 100644
          self.update_collaboration_mode_indicator();
          self.forked_from = session.forked_from_id;
          self.current_rollout_path = session.rollout_path.clone();
+@@ -365,7 +365,6 @@ impl ChatWidget {
+         }
+         // Emit notices after replacing or removing the placeholder header.
+         if previous_thread_id != self.thread_id
+-            && !matches!(display, SessionConfiguredDisplay::SideConversation)
+             && self.daybreak_enabled_for_model(self.current_model())
+         {
+             let notice = history_cell::new_info_event(
 diff --git a/codex-rs/tui/src/chatwidget/settings.rs b/codex-rs/tui/src/chatwidget/settings.rs
-index 4e3f382..f37824f 100644
+index 4e3f382..70bfd44 100644
 --- a/codex-rs/tui/src/chatwidget/settings.rs
 +++ b/codex-rs/tui/src/chatwidget/settings.rs
-@@ -186,6 +186,7 @@ impl ChatWidget {
+@@ -67,8 +67,7 @@ impl ChatWidget {
+     }
+ 
+     pub(crate) fn daybreak_enabled_for_model(&self, model: &str) -> bool {
+-        !self.side_conversation_active()
+-            && (self.daybreak_enabled || self.model_requires_daybreak(model))
++        self.daybreak_enabled || self.model_requires_daybreak(model)
+     }
+ 
+     pub(super) fn daybreak_command_description(&self) -> Option<&'static str> {
+@@ -186,6 +185,7 @@ impl ChatWidget {
              if !enabled {
                  self.current_goal_status_indicator = None;
                  self.current_goal_status = None;
@@ -302,7 +450,7 @@ index 4e3f382..f37824f 100644
                  self.turn_lifecycle.goal_status_active_turn_started_at = None;
                  self.turn_lifecycle.budget_limited_turn_ids.clear();
                  self.update_collaboration_mode_indicator();
-@@ -859,9 +860,17 @@ impl ChatWidget {
+@@ -859,9 +859,17 @@ impl ChatWidget {
          if !self.config.features.enabled(Feature::Goals) {
              self.current_goal_status_indicator = None;
              self.current_goal_status = None;
