@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PATCH_REVISION: "5"
+  PATCH_REVISION: "6"
   PATCH_FILE: patches/goal-cyber-policy-continuation.patch
   SIDE_CHAT_PATCH_FILE: patches/side-chat-model-selection.patch
 
@@ -106,6 +106,9 @@ jobs:
           - runner: macos-15
             target: aarch64-apple-darwin
             jobs: 4
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            jobs: 4
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -171,6 +174,11 @@ jobs:
         shell: bash
         run: echo "MACOSX_DEPLOYMENT_TARGET=14.0" >> "$GITHUB_ENV"
 
+      - name: Configure MSVC environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& (Join-Path $env:SOURCE_DIR ".github/actions/setup-msvc-env/setup-msvc-env.ps1") -Target $env:TARGET'
+
       - name: Restore Cargo download cache
         if: env.ACT != 'true'
         id: cargo-download-cache
@@ -218,7 +226,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$(python3 "$SOURCE_DIR/.github/scripts/rusty_v8_bazel.py" resolved-v8-crate-version)"
+          python=python3
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            python=python
+          fi
+          version="$("$python" "$SOURCE_DIR/.github/scripts/rusty_v8_bazel.py" resolved-v8-crate-version)"
           checksums="$SOURCE_DIR/third_party/v8/rusty_v8_${version//./_}.sha256"
           test -f "$checksums"
           cache_dir="$HOME/.cargo/codex-v8/$version/$TARGET"
@@ -248,9 +260,15 @@ jobs:
             printf '%s  %s\n' "$expected" "$path.download" | "${checksum[@]}"
             mv "$path.download" "$path"
           done
+          archive_path="$cache_dir/$archive"
+          binding_path="$cache_dir/$binding"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            archive_path="$(cygpath -w "$archive_path")"
+            binding_path="$(cygpath -w "$binding_path")"
+          fi
           {
-            echo "RUSTY_V8_ARCHIVE=$cache_dir/$archive"
-            echo "RUSTY_V8_SRC_BINDING_PATH=$cache_dir/$binding"
+            printf 'RUSTY_V8_ARCHIVE=%s\n' "$archive_path"
+            printf 'RUSTY_V8_SRC_BINDING_PATH=%s\n' "$binding_path"
           } >> "$GITHUB_ENV"
 
       - name: Save Codex rusty_v8 artifact cache
@@ -272,6 +290,10 @@ jobs:
             --bin codex-code-mode-host
             --bin codex-exec-server
           )
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export LIBSQLITE3_FLAGS=SQLITE_DISABLE_INTRINSIC
+            binaries+=(--bin codex-command-runner --bin codex-windows-sandbox-setup)
+          fi
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             cargo build --locked --release --target "$TARGET" \
               --bin bwrap -j "$BUILD_JOBS"
@@ -285,6 +307,7 @@ jobs:
             "${binaries[@]}" -j "$BUILD_JOBS"
 
       - name: Package and verify release binaries
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -351,11 +374,69 @@ jobs:
             shasum -a 256 "$archive"
           fi
 
+      - name: Package and verify Windows release binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release"
+          $packageDir = Join-Path $env:GITHUB_WORKSPACE "dist/$env:TARGET/package"
+          $archive = Join-Path $env:GITHUB_WORKSPACE "dist/codex-$env:TARGET.zip"
+          $binaries = @(
+            'codex', 'codex-code-mode-host', 'codex-exec-server',
+            'codex-command-runner', 'codex-windows-sandbox-setup'
+          )
+          foreach ($binary in $binaries) {
+            $path = Join-Path $releaseDir "$binary.exe"
+            if (-not (Test-Path $path -PathType Leaf)) { throw "Missing release binary: $path" }
+          }
+          & (Join-Path $releaseDir 'codex.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'codex.exe --version failed' }
+
+          $upstreamTag = '${{ needs.detect.outputs.upstream_tag }}'
+          $packageArgs = @(
+            '--target', $env:TARGET,
+            '--variant', 'codex',
+            '--package-version', $upstreamTag.Substring(6),
+            '--package-dir', $packageDir,
+            '--archive-output', $archive,
+            '--entrypoint-bin', (Join-Path $releaseDir 'codex.exe'),
+            '--code-mode-host-bin', (Join-Path $releaseDir 'codex-code-mode-host.exe'),
+            '--exec-server-bin', (Join-Path $releaseDir 'codex-exec-server.exe'),
+            '--codex-command-runner-bin', (Join-Path $releaseDir 'codex-command-runner.exe'),
+            '--codex-windows-sandbox-setup-bin', (Join-Path $releaseDir 'codex-windows-sandbox-setup.exe'),
+            '--cargo-profile', 'release', '--force'
+          )
+          $env:CODEX_REPO_ROOT = $env:SOURCE_DIR
+          & python (Join-Path $env:SOURCE_DIR 'scripts/build_codex_package.py') @packageArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Windows package builder failed' }
+
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            $entries = @($zip.Entries | ForEach-Object FullName)
+            $required = @(
+              'codex-package.json', 'bin/codex.exe', 'bin/codex-code-mode-host.exe',
+              'bin/codex-exec-server.exe', 'codex-path/rg.exe',
+              'codex-resources/codex-command-runner.exe',
+              'codex-resources/codex-windows-sandbox-setup.exe'
+            )
+            foreach ($entry in $required) {
+              if ($entries -cnotcontains $entry) { throw "Missing archive entry: $entry" }
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          & (Join-Path $packageDir 'bin/codex.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged codex.exe --version failed' }
+          Get-FileHash -Algorithm SHA256 $archive
+
       - name: Upload release archive
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: codex-${{ matrix.target }}
-          path: dist/codex-${{ matrix.target }}.tar.gz
+          path: |
+            dist/codex-${{ matrix.target }}.tar.gz
+            dist/codex-${{ matrix.target }}.zip
           if-no-files-found: error
           retention-days: 1
 
@@ -384,7 +465,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum codex-*.tar.gz > SHA256SUMS
+          sha256sum codex-*.tar.gz codex-*.zip > SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Create GitHub release
@@ -410,7 +491,7 @@ jobs:
             echo "- Side chat patch SHA-256: \`${side_chat_patch_sha}\`"
             echo "- Builder commit: \`${GITHUB_SHA}\`"
             echo
-            echo "The macOS artifact is unsigned."
+            echo "The macOS and Windows artifacts are unsigned."
           } > "$notes"
 
           gh release create "$RELEASE_TAG" \
@@ -419,4 +500,5 @@ jobs:
             --notes-file "$notes" \
             dist/codex-aarch64-unknown-linux-gnu.tar.gz \
             dist/codex-aarch64-apple-darwin.tar.gz \
+            dist/codex-x86_64-pc-windows-msvc.zip \
             dist/SHA256SUMS
