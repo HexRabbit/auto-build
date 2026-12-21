@@ -285,6 +285,17 @@ jobs:
         run: |
           set -euo pipefail
           cd "${SOURCE_DIR}/codex-rs"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            log_resources() {
+              echo "Linux resources at $(date -u +%FT%TZ)"
+              free -m
+              df -h "$RUNNER_TEMP"
+              ps -eo pid,rss,comm --sort=-rss | sed -n '1,10p'
+            }
+            (while true; do log_resources; sleep 120; done) &
+            monitor_pid=$!
+            trap 'status=$?; kill "$monitor_pid" 2>/dev/null || true; log_resources || true; exit "$status"' EXIT
+          fi
           binaries=(
             --bin codex
             --bin codex-code-mode-host
