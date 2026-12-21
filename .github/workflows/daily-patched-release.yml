@@ -19,8 +19,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PATCH_REVISION: "4"
+  PATCH_REVISION: "5"
   PATCH_FILE: patches/goal-cyber-policy-continuation.patch
+  SIDE_CHAT_PATCH_FILE: patches/side-chat-model-selection.patch
 
 jobs:
   detect:
@@ -143,6 +144,9 @@ jobs:
           patch_path="${automation_dir}/${PATCH_FILE}"
           git -C "$source_dir" apply --check "$patch_path"
           git -C "$source_dir" apply "$patch_path"
+          side_chat_patch_path="${automation_dir}/${SIDE_CHAT_PATCH_FILE}"
+          git -C "$source_dir" apply --check "$side_chat_patch_path"
+          git -C "$source_dir" apply "$side_chat_patch_path"
           {
             echo "SOURCE_DIR=$source_dir"
             echo "CARGO_TARGET_DIR=${RUNNER_TEMP}/codex-cargo-target"
@@ -379,6 +383,7 @@ jobs:
         run: |
           set -euo pipefail
           patch_sha="$(sha256sum "$PATCH_FILE" | awk '{print $1}')"
+          side_chat_patch_sha="$(sha256sum "$SIDE_CHAT_PATCH_FILE" | awk '{print $1}')"
 
           notes="$(mktemp)"
           {
@@ -388,6 +393,7 @@ jobs:
             echo "- Upstream commit: \`${UPSTREAM_SHA}\`"
             echo "- Patch revision: \`${PATCH_REVISION}\`"
             echo "- Patch SHA-256: \`${patch_sha}\`"
+            echo "- Side chat patch SHA-256: \`${side_chat_patch_sha}\`"
             echo "- Builder commit: \`${GITHUB_SHA}\`"
             echo
             echo "The macOS artifact is unsigned."

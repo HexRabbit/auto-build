@@ -1,0 +1,222 @@
+diff --git a/codex-rs/tui/src/chatwidget/model_command.rs b/codex-rs/tui/src/chatwidget/model_command.rs
+index e08bca3..3f01451 100644
+--- a/codex-rs/tui/src/chatwidget/model_command.rs
++++ b/codex-rs/tui/src/chatwidget/model_command.rs
+@@ -46,6 +46,9 @@ fn resolve_reasoning_effort(
+     let Some(effort) = args.effort.as_deref() else {
+         return Ok(if args.model.is_none() {
+             chat.current_reasoning_effort()
++                .filter(|effort| {
++                    !chat.side_conversation_active() || *effort != ReasoningEffort::Persistent
++                })
+                 .unwrap_or_else(|| model.default_reasoning_effort.clone())
+         } else {
+             model.default_reasoning_effort.clone()
+@@ -135,16 +138,23 @@ fn resolve_model_command(chat: &ChatWidget, args: &str) -> Result<ModelCommand,
+             "Model '{model_name}' is unavailable. Use /model to see available models."
+         ));
+     };
++    if chat.side_conversation_active() && args.effort.as_deref() == Some("persistent") {
++        return Err("Persistent mode is unavailable in side conversations.".into());
++    }
++    let model = chat
++        .side_chat_model_preset(model.clone())
++        .ok_or_else(|| format!("Model '{model_name}' is unavailable in side conversations."))?;
+     Ok(ModelCommand {
+         model: model.model.clone(),
+-        effort: resolve_reasoning_effort(chat, &args, model)?,
+-        service_tier: resolve_service_tier(chat, args.speed.as_deref(), model)?,
++        effort: resolve_reasoning_effort(chat, &args, &model)?,
++        service_tier: resolve_service_tier(chat, args.speed.as_deref(), &model)?,
+     })
+ }
+ 
+ impl ChatWidget {
+     pub(crate) fn persistent_mode_available(&self) -> bool {
+-        !self.model_catalog.provider_may_have_changed()
++        !self.side_conversation_active()
++            && !self.model_catalog.provider_may_have_changed()
+             && !self.restrict_model_picker_to_luna_reserve()
+             && (self.persistent_models().next().is_some()
+                 || self.selected_model_and_effort().1 == Some(ReasoningEffort::Persistent))
+diff --git a/codex-rs/tui/src/chatwidget/model_popups.rs b/codex-rs/tui/src/chatwidget/model_popups.rs
+index e8b5e3c..7f84667 100644
+--- a/codex-rs/tui/src/chatwidget/model_popups.rs
++++ b/codex-rs/tui/src/chatwidget/model_popups.rs
+@@ -128,6 +128,7 @@ impl ChatWidget {
+         let presets: Vec<ModelPreset> = presets
+             .into_iter()
+             .filter(|preset| preset.show_in_picker)
++            .filter_map(|preset| self.side_chat_model_preset(preset))
+             .collect();
+ 
+         let (current_model, _) = self.selected_model_and_effort();
+@@ -261,6 +262,7 @@ impl ChatWidget {
+             .unwrap_or_default()
+             .into_iter()
+             .filter(|preset| preset.show_in_picker && !Self::is_auto_model(&preset.model))
++            .filter_map(|preset| self.side_chat_model_preset(preset))
+             .collect();
+         self.open_all_models_popup_with_view_id(presets, ALL_MODELS_SELECTION_VIEW_ID);
+     }
+@@ -527,6 +529,9 @@ impl ChatWidget {
+     /// Max and Ultra require an explicit second step so expensive efforts cannot
+     /// be selected accidentally while moving through the normal effort scale.
+     pub(crate) fn open_reasoning_popup(&mut self, preset: ModelPreset) {
++        let Some(preset) = self.side_chat_model_preset(preset) else {
++            return;
++        };
+         let default_effort = preset.default_reasoning_effort.clone();
+         let supported = &preset.supported_reasoning_efforts;
+         let in_plan_mode =
+diff --git a/codex-rs/tui/src/chatwidget/session_model_selection.rs b/codex-rs/tui/src/chatwidget/session_model_selection.rs
+index 2d01d25..868d094 100644
+--- a/codex-rs/tui/src/chatwidget/session_model_selection.rs
++++ b/codex-rs/tui/src/chatwidget/session_model_selection.rs
+@@ -60,6 +60,34 @@ impl AstraModelPickerAction {
+ }
+ 
+ impl ChatWidget {
++    pub(super) fn side_chat_model_preset(&self, mut preset: ModelPreset) -> Option<ModelPreset> {
++        if !self.side_conversation_active() {
++            return Some(preset);
++        }
++        if (preset.model == LUNA_RESERVE_MODEL && !self.restrict_model_picker_to_luna_reserve())
++            || preset.model_specialty.as_deref()
++                == Some(codex_protocol::openai_models::MODEL_SPECIALTY_CYBER)
++        {
++            return None;
++        }
++        let advertised_efforts = !preset.supported_reasoning_efforts.is_empty();
++        preset
++            .supported_reasoning_efforts
++            .retain(|option| option.effort != ReasoningEffortConfig::Persistent);
++        if advertised_efforts && preset.supported_reasoning_efforts.is_empty() {
++            return None;
++        }
++        if preset.default_reasoning_effort == ReasoningEffortConfig::Persistent {
++            preset.default_reasoning_effort = preset
++                .supported_reasoning_efforts
++                .iter()
++                .min_by_key(|option| option.effort != ReasoningEffortConfig::Medium)?
++                .effort
++                .clone();
++        }
++        Some(preset)
++    }
++
+     pub(super) fn provider_requires_session_selection(&self) -> bool {
+         !self.model_catalog.is_default_provider()
+             || (self.model_catalog.provider().is_none()
+@@ -71,7 +99,7 @@ impl ChatWidget {
+         model: &str,
+         effort: Option<&ReasoningEffortConfig>,
+     ) -> PickerScope {
+-        if self.provider_requires_session_selection() {
++        if self.side_conversation_active() || self.provider_requires_session_selection() {
+             return PickerScope::Session;
+         }
+         if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+index 1071feb..b14eccb 100644
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -1452,10 +1452,8 @@ impl ChatWidget {
+                     QueueDrain::Continue
+                 }
+             }
+-            // Rejected mode commands won't open settings to restart the queue.
+-            SlashCommand::Goal | SlashCommand::Persistent if self.active_side_conversation => {
+-                QueueDrain::Continue
+-            }
++            // Rejected Persistent mode won't open settings to restart the queue.
++            SlashCommand::Persistent if self.active_side_conversation => QueueDrain::Continue,
+             SlashCommand::Feedback
+             | SlashCommand::Warnings
+             | SlashCommand::Export
+diff --git a/codex-rs/tui/src/chatwidget/tests/slash_commands.rs b/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
+index 0656ad4..2e7e275 100644
+--- a/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
++++ b/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
+@@ -286,25 +286,49 @@ async fn queued_goal_keeps_the_menu_after_catalog_refresh() {
+ 
+ #[tokio::test]
+ async fn unavailable_queued_persistent_command_drains_next_prompt() {
+-    for (command, side) in [("/persistent", false), ("/goal", true)] {
+-        let (mut chat, _rx, mut ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
+-        chat.thread_id = Some(ThreadId::new());
+-        let model = persistent_model(&chat);
+-        set_test_model_catalog(&mut chat, vec![model]);
+-        chat.sync_model_commands();
+-        handle_turn_started(&mut chat, "turn-1");
+-        chat.set_side_conversation_active(side);
+-        queue_composer_text_with_tab(&mut chat, command);
+-        queue_composer_text_with_tab(&mut chat, "next task");
+-        if !side {
+-            chat.set_model(crate::model_catalog::LUNA_RESERVE_MODEL);
+-        }
+-        complete_turn_with_message(&mut chat, "turn-1", Some("done"));
+-        let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+-            unreachable!()
+-        };
+-        assert_matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "next task");
+-    }
++    let (mut chat, _rx, mut ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
++    chat.thread_id = Some(ThreadId::new());
++    let model = persistent_model(&chat);
++    set_test_model_catalog(&mut chat, vec![model]);
++    chat.sync_model_commands();
++    handle_turn_started(&mut chat, "turn-1");
++    queue_composer_text_with_tab(&mut chat, "/persistent");
++    queue_composer_text_with_tab(&mut chat, "next task");
++    chat.set_model(crate::model_catalog::LUNA_RESERVE_MODEL);
++    complete_turn_with_message(&mut chat, "turn-1", Some("done"));
++    let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
++        unreachable!()
++    };
++    assert_matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "next task");
++}
++
++#[tokio::test]
++async fn side_goal_targets_the_side_thread_without_persistent_mode() {
++    let (mut chat, mut rx, _ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
++    let side_thread_id = ThreadId::new();
++    chat.thread_id = Some(side_thread_id);
++    chat.set_feature_enabled(Feature::Goals, /*enabled*/ true);
++    let model = persistent_model(&chat);
++    set_test_model_catalog(&mut chat, vec![model]);
++    chat.set_side_conversation_active(/*active*/ true);
++    chat.sync_model_commands();
++
++    assert!(!chat.persistent_mode_available());
++    assert!(
++        chat.builtin_command_flags()
++            .persistent_command_description
++            .is_none()
++    );
++    submit_composer_text(&mut chat, "/goal");
++    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event| {
++        matches!(event, AppEvent::OpenThreadGoalMenu { thread_id } if thread_id == side_thread_id)
++    }));
++
++    submit_composer_text(&mut chat, "/goal side task");
++    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event| {
++        matches!(event, AppEvent::SetThreadGoalDraft { thread_id, draft, .. }
++            if thread_id == side_thread_id && draft.objective == "side task")
++    }));
+ }
+ 
+ #[tokio::test]
+diff --git a/codex-rs/tui/src/slash_command.rs b/codex-rs/tui/src/slash_command.rs
+index 5abfb9a..66aab48 100644
+--- a/codex-rs/tui/src/slash_command.rs
++++ b/codex-rs/tui/src/slash_command.rs
+@@ -212,6 +212,8 @@ impl SlashCommand {
+         matches!(
+             self,
+             SlashCommand::Copy
++                | SlashCommand::Model
++                | SlashCommand::Goal
+                 | SlashCommand::Archive
+                 | SlashCommand::Dot
+                 | SlashCommand::Agents
