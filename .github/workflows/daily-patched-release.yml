@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PATCH_REVISION: "2"
+  PATCH_REVISION: "3"
   PATCH_FILE: patches/goal-cyber-policy-continuation.patch
 
 jobs:
