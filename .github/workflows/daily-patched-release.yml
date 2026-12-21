@@ -210,34 +210,48 @@ jobs:
         uses: actions/cache/restore@2c8a9bd7457de244a408f35966fab2fb45fda9c8 # v6.0.0
         with:
           path: ~/.cargo/codex-v8
-          key: rusty-v8-v1-${{ runner.os }}-${{ matrix.target }}-${{ needs.detect.outputs.upstream_sha }}
+          key: rusty-v8-v2-${{ runner.os }}-${{ matrix.target }}-${{ needs.detect.outputs.upstream_sha }}
           restore-keys: |
-            rusty-v8-v1-${{ runner.os }}-${{ matrix.target }}-
+            rusty-v8-v2-${{ runner.os }}-${{ matrix.target }}-
 
       - name: Configure Codex-built rusty_v8 artifacts
         shell: bash
         run: |
           set -euo pipefail
-          CODEX_REPO_ROOT="$SOURCE_DIR" python3 - "$SOURCE_DIR" "$TARGET" <<'PY'
-          import os
-          import sys
-          from pathlib import Path
-
-          source_dir = Path(sys.argv[1])
-          target = sys.argv[2]
-          sys.path.insert(0, str(source_dir / "scripts"))
-
-          from codex_package.targets import TARGET_SPECS
-          from codex_package.v8 import resolve_codex_v8_cargo_env
-
-          cargo_env = resolve_codex_v8_cargo_env(
-              TARGET_SPECS[target],
-              cache_root=Path.home() / ".cargo" / "codex-v8",
-          )
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
-              for name, value in cargo_env.items():
-                  print(f"{name}={value}", file=output)
-          PY
+          version="$(python3 "$SOURCE_DIR/.github/scripts/rusty_v8_bazel.py" resolved-v8-crate-version)"
+          checksums="$SOURCE_DIR/third_party/v8/rusty_v8_${version//./_}.sha256"
+          test -f "$checksums"
+          cache_dir="$HOME/.cargo/codex-v8/$version/$TARGET"
+          mkdir -p "$cache_dir"
+          profile=ptrcomp_sandbox_release
+          if [[ "$TARGET" == *-pc-windows-msvc ]]; then
+            archive="rusty_v8_${profile}_${TARGET}.lib.gz"
+          else
+            archive="librusty_v8_${profile}_${TARGET}.a.gz"
+          fi
+          binding="src_binding_${profile}_${TARGET}.rs"
+          if command -v sha256sum >/dev/null 2>&1; then
+            checksum=(sha256sum --check -)
+          else
+            checksum=(shasum -a 256 --check -)
+          fi
+          for asset in "$archive" "$binding"; do
+            expected="$(awk -v asset="$asset" '$2 == asset { print $1 }' "$checksums")"
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "Missing V8 checksum for $asset" >&2; exit 1; }
+            path="$cache_dir/$asset"
+            if [[ -f "$path" ]] && printf '%s  %s\n' "$expected" "$path" | "${checksum[@]}" >/dev/null 2>&1; then
+              continue
+            fi
+            curl -qfL --retry 3 --retry-all-errors \
+              "https://github.com/openai/codex/releases/download/rusty-v8-v${version}/${asset}" \
+              -o "$path.download"
+            printf '%s  %s\n' "$expected" "$path.download" | "${checksum[@]}"
+            mv "$path.download" "$path"
+          done
+          {
+            echo "RUSTY_V8_ARCHIVE=$cache_dir/$archive"
+            echo "RUSTY_V8_SRC_BINDING_PATH=$cache_dir/$binding"
+          } >> "$GITHUB_ENV"
 
       - name: Save Codex rusty_v8 artifact cache
         if: env.ACT != 'true' && steps.rusty-v8-cache.outputs.cache-hit != 'true'
